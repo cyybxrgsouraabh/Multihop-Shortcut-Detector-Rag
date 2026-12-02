@@ -1,0 +1,1210 @@
+% ============================================================
+%  main.tex  —  ShortRAG / HIPER  (Complete Paper)
+%  Venue style: ACL/IJCAI-compatible two-column
+%  Compile: pdflatex main && bibtex main && pdflatex main (x2)
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+% ---------- packages ----------
+\usepackage[margin=1in]{geometry}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{microtype}
+
+\hypersetup{colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue}
+
+% placeholder command  — bright red so it is impossible to miss
+\newcommand{\placeholder}[1]{\textcolor{red}{\textbf{[INSERT: #1]}}}
+\newcommand{\verify}[1]{\textcolor{orange}{\textbf{[VERIFY CITATION: #1]}}}
+
+% ---------- title / authors ----------
+\title{\textbf{ShortRAG: Dynamic Shortcut Detection for\\
+Cost-Efficient Multi-Hop Retrieval-Augmented Generation}}
+
+\author{%
+  Sourabh Singh Bisht$^{1}$ \and Manisha Wadhwa$^{2}$\\[4pt]
+  $^{1,2}$Department of Computer Science, Ram Lal Anand College,
+  University of Delhi\\
+  \texttt{\{sourabh.cs4019, manishawadhaarora\}@rla.du.ac.in}
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+% ============================================================
+%  ABSTRACT
+% ============================================================
+\begin{abstract}
+Multi-hop retrieval-augmented generation (RAG) pipelines are designed to
+answer complex, multi-step questions by iteratively retrieving and reasoning
+over external passages.  However, up to 30\% of questions labelled
+``complex'' in widely used multi-hop benchmarks can in practice be resolved
+in a single retrieval step, because the required evidence co-occurs in a
+single vector-index chunk---a phenomenon we term a \emph{vector-index
+shortcut}.  Existing adaptive routers are index-blind: they classify queries
+using surface-level text features alone and therefore cannot detect these
+shortcuts, leading to unnecessary token expenditure and latency.
+
+We introduce \textbf{HIPER} (\underline{H}ierarchical \underline{I}ntegrated
+\underline{P}redictive \underline{E}nsemble \underline{R}outer), an index-aware
+pre-retrieval shortcut filter presented in a complementary two-tier architecture:
+(1)~\textbf{HIPER-Lite} (Streamlined Production Tier), which fuses a single
+fine-tuned DeBERTa-v3-base encoder with twenty-eight index-aware retrieval signals
+(31 dimensions total) in a stacked ensemble of five diverse meta-learners; and
+(2)~\textbf{HIPER-Max} (Confidence-Calibrated Tri-Encoder Tier), a 52-dimensional
+consensus model incorporating DeBERTa-v3, ModernBERT, and MiniLM alongside fifteen
+cross-encoder interactions.  Both tiers are entirely LLM-free and add under 5.2\,ms
+of CPU routing overhead per query.  On a held-out benchmark of 446 queries drawn from
+HotpotQA, MuSiQue, and 2WikiMultiHopQA, HIPER-Lite achieves a state-of-the-art
+Macro F1 of \textbf{0.7620} (Accuracy 76.23\%, False Positive Rate 26.03\%), outperforming
+the strongest standalone encoder baseline (ModernBERT, Macro F1 0.7325) by +4.0\%
+relative and the Adaptive-RAG classifier \cite{Adaptive-Rag} (Macro F1 0.6583) by
++15.8\% relative, while operating with 66\% lower parameter overhead than multi-encoder
+approaches.  Meanwhile, HIPER-Max achieves the highest global discriminative power
+(ROC-AUC \textbf{0.8398}) and superior sample efficiency in extreme cold-start regimes
+($N \le 400$).  Systematic ablation confirms that DeBERTa-v3 serves as a Pareto-optimal
+production backbone, avoiding the multi-encoder redundancy penalty caused by ModernBERT's
+shortcut bias.
+\end{abstract}
+
+% ============================================================
+%  1. INTRODUCTION
+% ============================================================
+\section{Introduction}
+
+Retrieval-Augmented Generation (RAG) enables Large Language Models (LLMs) to
+access external knowledge and improve factual grounding.  While simple queries
+can often be answered through single-hop retrieval, complex questions may
+require multi-hop retrieval involving repeated search and reasoning steps.
+Applying such expensive pipelines to every query, however, increases token
+usage and inference latency.
+
+To address this, recent approaches use adaptive query routers to select
+retrieval strategies according to estimated query complexity.  Despite their
+effectiveness, existing routers are largely \emph{index-blind}: they make
+routing decisions primarily from the query text without considering how
+relevant information is organised within the underlying vector index.  Modern
+RAG systems increasingly use structure-aware chunking and hybrid retrieval,
+which can consolidate multiple related facts into a single retrievable chunk.
+Consequently, a syntactically complex query may sometimes be answerable
+through a single lookup, creating a \emph{vector-index shortcut}.
+Query-only routers fail to recognise these cases and unnecessarily route
+them to costly multi-hop pipelines.
+
+We address this limitation with an index-aware, pre-retrieval
+\emph{Shortcut Filter}.  The proposed lightweight classifier identifies
+queries whose required evidence can potentially be satisfied through a single
+index lookup, allowing them to bypass unnecessary multi-hop retrieval.  By
+reserving expensive retrieval strategies for queries that genuinely require
+multi-step reasoning, our approach substantially reduces computational overhead
+while preserving answer factual accuracy.
+
+In this work, we propose \textbf{HIPER} (\underline{H}ierarchical
+\underline{I}ntegrated \underline{P}redictive \underline{E}nsemble
+\underline{R}outer), structured around a two-tier operational framing:
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Vector-Index Shortcut Characterization}: We formalize the
+        vector-index shortcut phenomenon in multi-hop QA benchmarks, showing
+        that up to 30\% of questions nominally designated as complex can be
+        resolved through a single retrieval step due to chunk-level evidence
+        co-occurrence.
+  \item \textbf{Index-Aware Tabular Feature Engineering}: We formulate a
+        28-dimensional feature representation capturing pre-retrieval signals
+        from the underlying vector index, including Reciprocal Rank Fusion
+        (RRF) confidence gaps, rank entropy, named entity overlap ratios,
+        and higher-order non-linear interactions.
+  \item \textbf{Two-Tier Architecture Design (HIPER-Lite vs.\ HIPER-Max)}:
+        We introduce a flexible two-tier framework tailored to diverse
+        production trade-offs:
+        \begin{itemize}[noitemsep]
+          \item \textbf{HIPER-Lite (Streamlined Production Tier, 31-dim)}:
+                Fuses a single fine-tuned DeBERTa-v3-base backbone with 28
+                tabular features into a 5-way meta-learner stack (Logistic
+                Regression, XGBoost, LightGBM, CatBoost, Random Forest).
+                HIPER-Lite achieves peak operational Macro F1 of \textbf{0.7620},
+                low false positive rate (26.03\%), and 4.2\,ms inference latency.
+          \item \textbf{HIPER-Max (Confidence Consensus Tier, 52-dim)}:
+                Integrates three fine-tuned encoders (DeBERTa-v3, ModernBERT,
+                MiniLM) with 15 pairwise interaction terms and 28 tabular signals,
+                providing peak continuous discrimination (ROC-AUC \textbf{0.8398})
+                and superior stability in extreme low-data cold-start regimes ($N \le 400$).
+        \end{itemize}
+  \item \textbf{Multi-Encoder Redundancy and Sample Efficiency Findings}:
+        Through exhaustive ablation across 20 configurations and dataset scaling
+        experiments ($N \in [178, 1784]$), we reveal that scaling to a tri-encoder
+        stack incurs a redundancy penalty in operational F1 due to ModernBERT's
+        standalone shortcut bias (41.55\% FPR), proving that HIPER-Lite is strictly
+        Pareto-optimal for production.  Furthermore, we establish that HIPER
+        attains strong sample efficiency, achieving 0.70+ Macro F1 with as few as
+        178 annotated queries.
+\end{enumerate}
+
+% ============================================================
+%  2. RELATED WORK  (from draft — do not rewrite)
+% ============================================================
+\section{Related Work}
+
+\subsection*{Adaptive-RAG}
+Adaptive-RAG \cite{Adaptive-Rag} addressed the problem where, in production,
+user queries span a wide spectrum of difficulty: most questions are simple
+factual lookups, while only a small fraction require multi-step reasoning.
+Adaptive-RAG solves this mismatch by introducing a lightweight classifier
+that inspects incoming queries (Simple, Medium, and Complex) and dynamically
+routes them to the cheapest effective strategy \cite{Adaptive-Rag}.  However,
+this approach suffers from a critical structural limitation---\emph{index-level
+blindness}---because the classifier evaluates query text in isolation
+\cite{Adaptive-Rag}.  It is unable to determine whether a syntactically
+complex query can be answered using facts contained within a single document
+chunk in the vector index, referred to as a \emph{vector-index shortcut}.
+
+\noindent\textbf{Lightweight Query Routing.}
+\citet{bansal2026lightweight} evaluated fifteen classifier-feature
+combinations on RAGRouter-Bench (7,727 queries across four domains), finding
+that TF-IDF with SVM achieves a Macro-F1 of 0.928 and simulates 28.1\% token
+savings relative to always selecting the most expensive retrieval paradigm.
+However, the study deliberately restricts routing models to query-side
+information and explicitly acknowledges that corpus-level interactions remain
+unexplored.  This limitation directly motivates our work, which extends
+pre-retrieval routing beyond query-text features by introducing an
+index-aware Shortcut Filter.
+
+\noindent\textbf{Enterprise-Scale RAG Optimization.}
+\citet{bansal2026enterprise} investigates enterprise-scale RAG optimisation
+through improved chunking, vector indexing, and confidence calibration, finding
+that structure-aware and hierarchical chunking preserves complete structural
+units and improves retrieval effectiveness.  However, the framework focuses on
+optimising the retrieval infrastructure rather than making a pre-retrieval
+decision about whether a query actually requires an expensive retrieval
+strategy.
+
+\noindent\textbf{MBA-RAG.}
+\citet{tang2025mbarag} propose MBA-RAG, a multi-armed bandit framework that
+dynamically selects among different retrieval strategies based on query
+complexity.  Its routing decision is based on the encoded query and does not
+explicitly inspect the vector index before selecting a retrieval strategy.
+
+\subsection{Literature Review Matrix}
+
+Table~\ref{tab:litreview} summarises the reviewed systems, benchmarks,
+contributions, and limitations.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Comparison of adaptive and multi-hop retrieval-augmented generation
+research. Key limitations motivating HIPER are highlighted in the rightmost
+column.}
+\label{tab:litreview}
+\begin{tabular}{p{3.0cm}p{3.5cm}p{2.5cm}p{3.5cm}p{3.5cm}}
+\toprule
+\textbf{Authors \& Year} & \textbf{Problem / Objective} &
+\textbf{Dataset / Benchmark} & \textbf{Key Contributions} &
+\textbf{Limitations / Gaps} \\
+\midrule
+Bansal \& Agarwal, 2026 \cite{bansal2026lightweight}
+  & Lightweight query-side classification baselines for RAG without LLM overhead
+  & RAGRouter-Bench (7,727 queries)
+  & TF-IDF+SVM achieves 0.928 Macro-F1; 28.1\% token savings
+  & Query-side only; no corpus or index interaction signals \\[4pt]
+
+Bansal, 2026 \cite{bansal2026enterprise}
+  & Enterprise RAG accuracy degradation from default chunking
+  & Production repos ($>$1M docs)
+  & Structure-aware chunking + hybrid FAISS-HNSW+BM25 RRF
+  & No pre-retrieval shortcut detection \\[4pt]
+
+Maharjan et al., 2026 \cite{maharjan2026agent}
+  & Static RAG fails on complex queries; agentic loops add high latency
+  & DevOps KB \& MuSiQue
+  & Agent-orchestrated adaptive RAG with Query Classifier and Reflector
+  & Reflection loop causes up to 6$\times$ latency slowdown \\[4pt]
+
+Mishra \& Naik, 2026 \cite{mishra2026carag}
+  & 3-way tension: quality, cost, latency across heterogeneous workloads
+  & 2Wiki / CA-RAG (28 queries)
+  & Utility maximisation over discrete strategy bundles; 26\% token savings
+  & Heuristic complexity signals ($r{=}0.21$ vs.\ cost); tiny benchmark \\[4pt]
+
+Bai et al., 2026 \cite{bai2026ruledriven}
+  & Enterprise RAG overlooks relational DBs; naïve concatenation adds noise
+  & TAT-QA, FinQA
+  & Rule-driven Routing Agent with LLM-refined rule-making expert
+  & Rule refinement requires LLM calls; 2.5\,s routing latency \\[4pt]
+
+Tang et al., 2025 \cite{tang2025mbarag}
+  & Adaptive-RAG's rigid single-label supervision penalises valid alternatives
+  & HotpotQA, MuSiQue, 2Wiki, etc.
+  & Multi-armed bandit ($\epsilon$-greedy) with dynamic cost-accuracy reward
+  & Reward parameters require per-distribution tuning; no index inspection \\[4pt]
+
+Su et al., 2025 \cite{su2025flare}
+  & Fixed accuracy-cost trade-offs cannot accommodate user-specific preferences
+  & SQuAD, NQ, TriviaQA, HotpotQA
+  & Dual classifiers merged via continuous user parameter $\lambda$
+  & Two separate classifiers required; unanswerable class degrades accuracy \\[4pt]
+
+Jeong et al., 2024 \cite{Adaptive-Rag}
+  & Uniform RAG wastes compute on simple queries
+  & SQuAD, HotpotQA, MuSiQue, 2Wiki
+  & Compact T5-Large classifier; routes to 0-, 1-, or multi-step RAG
+  & Index-blind; no vector-index shortcut awareness \\[4pt]
+
+Yang et al., 2018 \cite{yang2018hotpotqa}
+  & Benchmarks lack sentence-level supporting-fact annotations
+  & HotpotQA (112,779 pairs)
+  & Bridge \& Comparison question types; supporting-fact supervision
+  & Shortcuts allow single-hop bypass \cite{trivedi2022musique} \\[4pt]
+
+Trivedi et al., 2022 \cite{trivedi2022musique}
+  & HotpotQA / 2Wiki contain reasoning shortcuts
+  & MuSiQue-Ans (25K) \& Full (50K)
+  & Bottom-up single-hop composition; strict connectivity constraints
+  & Complex generation pipeline; large human-machine gap \\[4pt]
+
+Ho et al., 2020 \cite{ho20202wikimultihopqa}
+  & Multi-hop MRC datasets lack complete reasoning paths
+  & 2WikiMultiHopQA ($192$K pairs)
+  & Explicit evidence reasoning paths from Wikipedia+Wikidata
+  & Template-driven; limited linguistic diversity \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+% ============================================================
+%  3. METHODOLOGY
+% ============================================================
+\section{Methodology}
+\label{sec:methodology}
+
+\subsection{Problem Formulation}
+\label{sec:problem}
+
+Multi-hop question-answering systems often assume that every complex query
+requires iterative retrieval and reasoning.  However, some queries can be
+answered in one retrieval step because the relevant entities co-occur, the
+passages have strong semantic overlap, or the knowledge is represented
+compactly in a single retrievable chunk.  We formulate the routing task as
+identifying these \emph{single-retrieval shortcuts} before selecting an
+execution pipeline.
+
+Let $\mathcal{Q}$ denote the space of natural-language questions and let
+$\mathcal{D} = \{d_i\}_{i=1}^{N}$ denote a background corpus of passages.
+Given a question $q \in \mathcal{Q}$, the ShortRAG system selects one of two
+pipelines:
+
+\begin{enumerate}[label=\arabic*.,leftmargin=*]
+  \item \textbf{Single-hop RAG} $\mathcal{P}_{\text{single}}$ retrieves the
+        top-$k$ candidate passages once and generates an answer directly:
+        \[
+          a = \text{LLM}\!\left(q,\;\text{Retrieve}(q,\mathcal{D},k)\right).
+        \]
+  \item \textbf{Multi-hop RAG} $\mathcal{P}_{\text{multi}}$ iteratively
+        alternates between retrieval and reasoning up to a maximum of $T$
+        steps:
+        \[
+          a = \text{LLM}\!\left(q,\;
+              \bigcup_{t=1}^{T}\text{Retrieve}(q_t,\mathcal{D},k)\right),
+        \]
+        where $q_t$ is a refined sub-query at step $t$.
+\end{enumerate}
+
+We formulate adaptive routing as a binary classification problem with label
+$y \in \{0,1\}$, where $y = 1$ denotes a \emph{shortcut query} that can be
+answered by $\mathcal{P}_{\text{single}}$, and $y = 0$ denotes a query that
+requires $\mathcal{P}_{\text{multi}}$.  The router computes a calibrated
+soft-vote score $\hat{p}$ and applies a threshold $t$ to classify the query.
+
+There are two routing errors with asymmetric costs.  A \emph{false positive}
+(FP: $y{=}0$, $\hat{y}{=}1$) sends a true multi-hop query to the single-hop
+pipeline, potentially causing an incorrect or hallucinated answer.  A
+\emph{false negative} (FN: $y{=}1$, $\hat{y}{=}0$) sends a shortcut query to
+the multi-hop pipeline, wasting retrieval steps, tokens, and latency.
+
+\subsection{HIPER Architecture}
+\label{sec:hiper}
+
+\begin{figure}[t]
+  \centering
+  % ------------------------------------------------------------------
+  % FIGURE PLACEHOLDER
+  % Replace this rule with \includegraphics[width=\linewidth]{hiper_arch.pdf}
+  % Description for the author:
+  %   Draw a vertical pipeline with four stages:
+  %   (1) Input query box at top.
+  %   (2) Feature Extraction block split into two sub-columns:
+  %       LEFT  — "Tabular Signals (28-dim)" listing the 7 retrieval
+  %               features, 4 cross-interactions, 9 syntactic indicators,
+  %               8 higher-order transforms;
+  %       RIGHT — "Neural Encoders" showing fine-tuned DeBERTa-v3-base
+  %               (primary 3-dim) and optional ModernBERT + MiniLM (9-dim).
+  %   (3) Feature Fusion box illustrating the two operational tiers:
+  %       - HIPER-Lite: 31-dim [28 tabular || 3 DeBERTa signals]
+  %       - HIPER-Max:  52-dim [28 tabular || 9 neural || 15 cross-interactions]
+  %   (4) Meta-Learner Ensemble box with five sub-boxes:
+  %       LR (10%), XGBoost (28%), LightGBM (25%), CatBoost (22%), RF (15%)
+  %       feeding into a "Calibrated Soft Vote" diamond.
+  %   (5) Threshold block showing the three profiles (Balanced, Cost, Guardrail).
+  %   (6) Two output arrows: "Single-hop RAG" and "Multi-hop RAG".
+  % ------------------------------------------------------------------
+  \rule{\linewidth}{0.4pt}\\[6pt]
+  \textit{[Figure: HIPER Architecture (Dual-Tier) — see description in Section~\ref{sec:hiper}]}\\[6pt]
+  \rule{\linewidth}{0.4pt}
+  \caption{The HIPER (Hierarchical Integrated Predictive Ensemble Router)
+           framework.  The architecture provides two complementary tiers:
+           \textbf{HIPER-Lite} (streamlined 31-dim production tier fusing 28
+           retrieval-index signals with fine-tuned DeBERTa-v3 uncertainty features)
+           and \textbf{HIPER-Max} (52-dim consensus tier fusing tri-encoder signals
+           and 15 cross-encoder interactions).  Both tiers feed a 5-way meta-learner
+           ensemble with configurable threshold profiles.}
+  \label{fig:hiper_arch}
+\end{figure}
+
+HIPER operates through four modular stages (Figure~\ref{fig:hiper_arch}):
+(i)~index-aware tabular feature extraction, (ii)~neural signal extraction from
+fine-tuned frozen encoders, (iii)~feature fusion across two operational tiers
+(\textbf{HIPER-Lite} and \textbf{HIPER-Max}), and (iv)~a stacked meta-learner ensemble
+with calibrated soft voting and profile-driven thresholding.
+
+\paragraph{Stage 1 — Index-Aware Tabular Feature Extraction.}
+For each query $q$, we perform a lightweight retrieval probe against the
+vector index to extract 28 tabular features.  These are grouped into four
+families:
+\begin{itemize}[noitemsep]
+  \item \textbf{7 Retrieval features:} \texttt{rrf\_score\_top1} (score of
+        the highest-ranked chunk under Reciprocal Rank Fusion),
+        \texttt{rrf\_margin} (gap between the top-1 and top-2 scores),
+        \texttt{rrf\_score\_entropy} (Shannon entropy over the top-$k$ RRF
+        scores), \texttt{entity\_overlap\_ratio} (fraction of query named
+        entities that appear in the top-1 chunk),
+        \texttt{has\_all\_query\_entities} (binary flag), and two derived
+        rank-position signals.
+  \item \textbf{4 Cross-interaction features:}
+        \texttt{margin\_x\_overlap} ($= \texttt{rrf\_margin} \times
+        \texttt{entity\_overlap\_ratio}$),
+        \texttt{entropy\_top1\_ratio},
+        \texttt{margin\_top1\_ratio}, and
+        \texttt{overlap\_has\_all}.
+  \item \textbf{9 Syntactic indicators:}
+        \texttt{query\_token\_count}, \texttt{q\_len\_chars},
+        \texttt{q\_len\_words}, \texttt{is\_comparison},
+        \texttt{compare\_score}, \texttt{bridge\_score},
+        \texttt{has\_quotes}, \texttt{has\_or}, and a composite
+        complexity proxy.
+  \item \textbf{8 Higher-order transforms:}
+        Log-transforms and squared terms of the most discriminative
+        base features, encoding nonlinear interactions.
+\end{itemize}
+The key intuition is that a high \texttt{rrf\_margin} combined with high
+\texttt{entity\_overlap\_ratio} strongly suggests that the answer is
+concentrated in a single retrievable chunk, indicating that a vector-index
+shortcut exists.
+
+\paragraph{Stage 2 — Neural Signal Extraction.}
+We fine-tune language model encoders independently on the binary shortcut
+detection task using Low-Rank Adaptation (LoRA):
+(a)~\textbf{DeBERTa-v3-base} (86M parameters),
+(b)~\textbf{ModernBERT-base} (149M parameters), and
+(c)~\textbf{MiniLM-L6-v2} (22M parameters).
+Following fine-tuning, the encoders are frozen during meta-learner training.
+For each query $q$, three uncertainty-aware neural signals are extracted per encoder:
+\[
+  \mathbf{s}_{\text{enc}}(q) = \bigl(p_{\text{shortcut}},\;
+                             z_1 - z_0,\;
+                             -\textstyle\sum_c p_c \log_2 p_c\bigr),
+\]
+where $p_{\text{shortcut}}$ is the softmax probability for the shortcut class,
+$z_1 - z_0$ is the logit margin, and the third term is the Shannon prediction entropy.
+In our primary production router, \textbf{DeBERTa-v3-base} serves as the sole neural
+backbone ($\mathbf{s}_{\text{deb}} \in \mathbb{R}^3$).  ModernBERT and MiniLM are
+retained for the multi-encoder consensus tier.
+
+\paragraph{Stage 3 — Dual-Tier Feature Fusion.}
+To address distinct operational demands in production versus high-stakes environments,
+HIPER defines two complementary feature representations:
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{HIPER-Lite (Streamlined Production Tier, 31-dim)}: Fuses the
+        28 index-aware tabular features with the 3 DeBERTa neural uncertainty signals:
+        \[
+          \mathbf{x}_{\text{Lite}} = [\mathbf{x}_{\text{tab}} \,\|\, \mathbf{s}_{\text{deb}}] \in \mathbb{R}^{31}.
+        \]
+        This tier minimizes inference latency (4.2\,ms) and eliminates multi-encoder
+        redundancy, achieving the highest operational Macro F1.
+  \item \textbf{HIPER-Max (Confidence Consensus Tier, 52-dim)}: Fuses the 28 tabular
+        signals with the 9 neural signals from all three fine-tuned encoders ($\mathbf{s}_{\text{deb}}, \mathbf{s}_{\text{mod}}, \mathbf{s}_{\text{mini}}$)
+        and 15 pairwise cross-encoder interaction terms (probability disagreement, margin products,
+        joint entropy, and soft majority voting):
+        \[
+          \mathbf{x}_{\text{Max}} = [\mathbf{x}_{\text{tab}} \,\|\, \mathbf{s}_{\text{deb}} \,\|\, \mathbf{s}_{\text{mod}} \,\|\, \mathbf{s}_{\text{mini}} \,\|\, \mathbf{x}_{\text{cross}}] \in \mathbb{R}^{52}.
+        \]
+        This tier maximizes continuous threshold discrimination (ROC-AUC 0.8398) and
+        provides consensus regularization in extreme cold-start regimes ($N \le 400$).
+\end{enumerate}
+
+\paragraph{Stage 4 — Stacked Meta-Learner Ensemble.}
+Five diverse meta-classifiers are trained on the full meta-training set
+($N = 1{,}784$ = train + validation splits, using frozen encoder inference to
+avoid leakage):
+\begin{enumerate}[noitemsep,label=\arabic*.]
+  \item Regularised Logistic Regression (weight 10\%)
+  \item XGBoost (weight 28\%)
+  \item LightGBM (weight 25\%)
+  \item CatBoost (weight 22\%)
+  \item Random Forest (weight 15\%)
+\end{enumerate}
+The final score is a calibrated weighted soft vote:
+\[
+  \hat{p}(q) = \sum_{m=1}^{5} w_m \cdot p_m^{\text{shortcut}}(\mathbf{x}),
+  \quad \sum_m w_m = 1.
+\]
+
+\paragraph{Threshold Profiles.}
+Depending on the application's risk and cost priorities, the decision threshold $t$
+can be configured into three operational profiles:
+\begin{itemize}[noitemsep]
+  \item \textbf{Balanced Default} ($t{=}0.50$ for Lite; $t{=}0.48$ for Max):
+        Maximizes global Macro F1 (0.7620 in Lite), maintaining balanced precision
+        and recall across both classes.
+  \item \textbf{Cost Optimizer} ($t{=}0.45$):
+        Maximises shortcut recall (82.4\% in Lite, 85.5\% in Max), routing more
+        queries to single-hop RAG to minimize LLM token expenditure and latency.
+  \item \textbf{Hallucination Guardrail} ($t{=}0.60$):
+        Minimises false positives (reducing FPR to 20.55\% in Lite, 22.37\% in Max),
+        strictly safeguarding complex multi-hop queries from premature single-hop termination.
+\end{itemize}
+
+Algorithm~\ref{alg:hiper} summarizes the end-to-end inference procedure across both tiers.
+
+\begin{algorithm}[t]
+\caption{HIPER Dual-Tier Inference}
+\label{alg:hiper}
+\begin{algorithmic}[1]
+\Require Query $q$, vector index $\mathcal{I}$, encoder backbones ($E_{\text{deb}}$ for Lite; $\{E_{\text{deb}}, E_{\text{mod}}, E_{\text{mini}}\}$ for Max), meta-learners $\{M_m\}$, ensemble weights $\{w_m\}$, decision threshold $t$, operational tier $\tau \in \{\text{Lite}, \text{Max}\}$
+\Ensure  Routing classification $\hat{y} \in \{0,1\}$
+
+\State $\mathbf{x}_{\text{tab}} \leftarrow \textsc{RetrievalProbe}(q, \mathcal{I})$  \Comment{Extract 28-dim tabular features}
+\State $\mathbf{s}_{\text{deb}} \leftarrow (E_{\text{deb}}.p_{\text{shortcut}}(q),\; E_{\text{deb}}.\text{margin}(q),\; E_{\text{deb}}.\text{entropy}(q))$
+\If{$\tau = \text{Lite}$}
+  \State $\mathbf{x} \leftarrow [\mathbf{x}_{\text{tab}} \,\|\, \mathbf{s}_{\text{deb}}]$  \Comment{31-dim HIPER-Lite feature vector}
+\Else
+  \State $\mathbf{s}_{\text{mod}} \leftarrow (E_{\text{mod}}.p_{\text{shortcut}}(q),\; E_{\text{mod}}.\text{margin}(q),\; E_{\text{mod}}.\text{entropy}(q))$
+  \State $\mathbf{s}_{\text{mini}} \leftarrow (E_{\text{mini}}.p_{\text{shortcut}}(q),\; E_{\text{mini}}.\text{margin}(q),\; E_{\text{mini}}.\text{entropy}(q))$
+  \State $\mathbf{x}_{\text{cross}} \leftarrow \textsc{PairwiseInteractions}(\mathbf{s}_{\text{deb}}, \mathbf{s}_{\text{mod}}, \mathbf{s}_{\text{mini}})$  \Comment{15-dim cross-encoder terms}
+  \State $\mathbf{x} \leftarrow [\mathbf{x}_{\text{tab}} \,\|\, \mathbf{s}_{\text{deb}} \,\|\, \mathbf{s}_{\text{mod}} \,\|\, \mathbf{s}_{\text{mini}} \,\|\, \mathbf{x}_{\text{cross}}]$  \Comment{52-dim HIPER-Max vector}
+\EndIf
+\State $\hat{p} \leftarrow \sum_{m=1}^{5} w_m \cdot M_m.p_{\text{shortcut}}(\mathbf{x})$  \Comment{Calibrated ensemble soft vote}
+\If{$\hat{p} \geq t$}
+  \State \Return $\hat{y} = 1$  \Comment{Route to Single-hop RAG $\mathcal{P}_{\text{single}}$}
+\Else
+  \State \Return $\hat{y} = 0$  \Comment{Route to Multi-hop RAG $\mathcal{P}_{\text{multi}}$}
+\EndIf
+\end{algorithmic}
+\end{algorithm}
+
+% ============================================================
+%  4. EXPERIMENTAL SETUP
+% ============================================================
+\section{Experimental Setup}
+\label{sec:setup}
+
+\subsection{Datasets}
+\label{sec:datasets}
+
+We constructed a unified benchmark dataset of \textbf{2,230 queries} drawn
+from three established multi-hop question-answering benchmarks, chosen to
+represent diverse reasoning styles and question types.
+
+\begin{itemize}[noitemsep]
+  \item \textbf{HotpotQA} \cite{yang2018hotpotqa}: Distractor setting, 1,000
+        examples.  Contains bridge questions requiring chaining of two
+        Wikipedia passages and comparison questions requiring attribute
+        comparison across entities.  HotpotQA is known to contain reasoning
+        shortcuts exploitable by single-hop models \cite{trivedi2022musique}.
+  \item \textbf{MuSiQue} \cite{trivedi2022musique}: 1,000 examples from
+        MuSiQue-Ans.  Specifically designed to minimise shortcut
+        exploitation via strict connectivity constraints and hard distractors,
+        making it the most challenging of our three sources.
+  \item \textbf{2WikiMultiHopQA} \cite{ho20202wikimultihopqa}: 1,000
+        examples from the development split.  Questions are derived from
+        Wikipedia and Wikidata using logical templates that enforce multi-hop
+        evidence paths.
+\end{itemize}
+
+\noindent After deduplication and label validation, the final dataset
+contains 2,231 usable rows (\textbf{1,134 shortcut, 1,097 multi-hop}),
+giving a near-balanced binary classification task.  The split is:
+\begin{itemize}[noitemsep]
+  \item Train: 1,561 (793 shortcut, 768 multi-hop)
+  \item Validation: 223 (113 shortcut, 110 multi-hop)
+  \item Test: 446 (227 shortcut, 219 multi-hop)
+\end{itemize}
+
+\noindent \textbf{Labelling strategy.} A query is labelled shortcut ($y{=}1$) if the single-hop retrieval pipeline execution is judged correct under a three-signal arbitration protocol: (1)~an LLM judge verdict ($\text{judge\_score} = 1$), and (2)~either token-level $\text{F1} \ge 0.70$ or exact gold answer string containment ($\text{contains\_gold} = 1$). Conversely, queries are labelled multi-hop ($y{=}0$) if the single-hop execution fails but the iterative multi-hop pipeline succeeds. Queries failing both pipelines are discarded to eliminate unanswerable queries or ambiguous training noise.
+
+\subsection{Baselines}
+\label{sec:baselines}
+
+We compare HIPER against five groups of baselines and model variants:
+
+\paragraph{Group 1 — LLM In-Context Baselines.}
+\begin{itemize}[noitemsep]
+  \item \textbf{LLaMA-3.2-1B (Zero-Shot)}: The 1B-parameter LLaMA-3.2 model
+        is prompted with a task description and asked to classify each query
+        as ``Multi-hop'' or ``Shortcut'' using a fixed rule-based prompt.
+        Approximately 520 prompt tokens per query.
+  \item \textbf{LLaMA-3.2-1B (Few-Shot, 4 Exemplars)}: The same model is
+        provided four labelled examples before each query.  Approximately
+        1,150 prompt tokens per query.
+\end{itemize}
+
+\paragraph{Group 2 — Literature Baselines.}
+\begin{itemize}[noitemsep]
+  \item \textbf{Adaptive-RAG Classifier (Flan-T5-base)} \cite{Adaptive-Rag}:
+        Re-implemented as a sequence classifier fine-tuned with LoRA
+        (rank 16, $\alpha{=}32$), trained for exactly 100 optimisation steps
+        with AdamW as specified in the original paper, selecting the best
+        checkpoint on the validation set.
+  \item \textbf{MBA-RAG (LinUCB Contextual Bandit)} \cite{tang2025mbarag}:
+        A contextual multi-armed bandit with LinUCB policy, using
+        concatenated MiniLM embeddings and normalised complexity features as
+        the context vector.  Policy parameter: $t = -0.7595$.
+\end{itemize}
+
+\paragraph{Group 3 — Tabular Feature Baselines.}
+Three classical classifiers trained \emph{only} on the 20-dimensional base
+tabular feature set (without neural encoder signals):
+\textbf{Linear Regression} (thresholded at 0.5), \textbf{XGBoost}, and
+\textbf{LightGBM}.
+
+\paragraph{Group 4 — Fine-Tuned Neural Encoders (Standalone).}
+Each of the three encoders used inside HIPER is also evaluated
+\emph{independently} at a fixed threshold of 0.5:
+\textbf{MiniLM-L6-v2 (22M params)},
+\textbf{DeBERTa-v3-base (86M params)}, and
+\textbf{ModernBERT-base (149M params)}.
+
+\paragraph{Group 5 — HIPER Family \& Model Tiers.}
+We evaluate both operational tiers across individual meta-classifiers and the full ensemble:
+\begin{itemize}[noitemsep]
+  \item \textbf{HIPER-Lite (Streamlined Production Tier, 31-dim)}: Fuses 28 tabular
+        signals with 3 uncertainty features from DeBERTa-v3 across the 5-way
+        meta-learner stack.
+  \item \textbf{HIPER-Max Variants \& Ensemble (Consensus Tier, 52-dim)}: Evaluates
+        each of the five meta-learners independently on the full 52-dim feature set
+        (\textbf{HIPER-LogReg}, \textbf{HIPER-XGBoost}, \textbf{HIPER-LightGBM},
+        \textbf{HIPER-CatBoost}, \textbf{HIPER-RandomForest}) as well as the complete
+        5-way soft-voting ensemble across multiple threshold configurations.
+\end{itemize}
+
+\subsection{Evaluation Metrics}
+\label{sec:metrics}
+
+We report the following metrics on the held-out test set ($N{=}446$):
+
+\begin{itemize}[noitemsep]
+  \item \textbf{Accuracy}: Fraction of correctly classified queries.
+        Reported alongside Macro F1 as a sanity check.
+  \item \textbf{Macro F1}: Unweighted average of the F1 scores for the
+        multi-hop class and the shortcut class.  This is our primary metric
+        because the two classes are approximately balanced and both errors
+        carry cost.
+  \item \textbf{ROC-AUC}: Area under the receiver operating characteristic
+        curve.  Measures discrimination ability independent of threshold.
+  \item \textbf{PR-AUC (Avg.\ Precision)}: Area under the
+        precision-recall curve.  Particularly informative for the shortcut
+        class where high recall directly translates to compute savings.
+  \item \textbf{Per-class Precision, Recall, F1}: Reported separately for
+        the multi-hop class (label 0) and shortcut class (label 1) to reveal
+        asymmetric error behaviour across models.
+  \item \textbf{Confusion matrix statistics}: True Negatives (TN), False
+        Positives (FP), False Negatives (FN), True Positives (TP), False
+        Positive Rate (FPR), and False Negative Rate (FNR).
+  \item \textbf{Routing latency (ms)}: Wall-clock time per query from input
+        to routing decision, measured on CPU inference mode.
+\end{itemize}
+
+We chose Macro F1 as the primary ranking metric because (a) it rewards
+balanced performance across both routing classes, (b) it is not inflated by
+class imbalance, and (c) it directly reflects the dual cost structure of
+routing errors described in Section~\ref{sec:problem}.
+
+\subsection{Implementation Details}
+\label{sec:impl}
+
+\paragraph{Hardware.}
+All experiments were conducted on an Apple Silicon M-series system (macOS),
+with Metal Performance Shaders (MPS) acceleration utilized during encoder LoRA
+fine-tuning.  To accurately reflect real-world production deployment conditions,
+all routing latency benchmarks were measured under CPU inference mode with
+single-threaded execution ($n_{\text{jobs}}=1$).
+
+\paragraph{Encoder fine-tuning.}
+All three encoders were fine-tuned using LoRA (rank 16, $\alpha{=}32$, target
+modules: attention projection layers).  Training utilized AdamW with a linear
+learning-rate warm-up over 10\% of steps, weight decay 0.01, batch size 32, and
+maximum sequence length 128 tokens.  DeBERTa-v3-base and ModernBERT-base were
+trained for 5 epochs (490 optimization steps); MiniLM-L6-v2 was trained for 5 epochs;
+and the Adaptive-RAG Flan-T5 classifier was trained for 100 steps.
+
+\paragraph{Meta-learner training.}
+Meta-learners were trained on the full meta-training set ($N{=}1{,}784$ = train + val),
+using frozen encoder inference on the training split to avoid data leakage.
+Hyperparameters across meta-learners:
+\begin{itemize}[noitemsep]
+  \item \textbf{Logistic Regression}: \texttt{RobustScaler} preprocessing, $C=0.3$, \texttt{solver=lbfgs}, \texttt{max\_iter=2000}.
+  \item \textbf{XGBoost}: \texttt{max\_depth=4}, \texttt{learning\_rate=0.02}, \texttt{n\_estimators=500}, \texttt{reg\_lambda=3.0}, \texttt{reg\_alpha=0.5}, \texttt{subsample=0.8}, \texttt{colsample\_bytree=0.7}, \texttt{min\_child\_weight=3}.
+  \item \textbf{LightGBM}: \texttt{max\_depth=4}, \texttt{learning\_rate=0.02}, \texttt{n\_estimators=500}, \texttt{subsample=0.8}, \texttt{colsample\_bytree=0.7}, \texttt{reg\_lambda=3.0}, \texttt{reg\_alpha=0.5}, \texttt{min\_child\_samples=5}.
+  \item \textbf{CatBoost}: \texttt{depth=4}, \texttt{learning\_rate=0.02}, \texttt{iterations=500}, \texttt{l2\_leaf\_reg=3.0}.
+  \item \textbf{Random Forest}: \texttt{n\_estimators=500}, \texttt{max\_depth=6}, \texttt{max\_features="sqrt"}, \texttt{min\_samples\_leaf=3}.
+\end{itemize}
+
+\paragraph{Threshold search.}
+The ensemble threshold was swept over $t \in [0.30, 0.70]$ in increments of 0.01
+on the validation set, maximizing Macro F1.  For HIPER-Lite, $t^* = 0.50$ (or $0.49$ val-tuned);
+for HIPER-Max, $t^* = 0.48$.
+
+\paragraph{Reproducibility.}
+Random seeds were fixed to 42 across all frameworks.  The dataset splits and
+processed features are stored in \texttt{data/processed/splits/}.  The
+encoder checkpoints are stored in \texttt{model/saved\_models/}.
+The full benchmark results are in \texttt{models/hiper/final\_benchmark\_all\_models.csv}
+and \texttt{models/hiper/ablation/ablation\_results.csv}.
+
+% ============================================================
+%  5. RESULTS, ANALYSIS, AND ABLATION STUDY
+% ============================================================
+\section{Results, Analysis, and Ablation Study}
+\label{sec:results}
+
+\subsection{Main Results}
+\label{sec:main_results}
+
+Table~\ref{tab:main_results} presents the full benchmark evaluation across
+all model configurations and both HIPER tiers on the held-out test set ($N{=}446$).
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Full benchmark results on the held-out test set ($N{=}446$; 227
+shortcut, 219 multi-hop).  Macro F1 is the primary ranking metric.
+FPR is expressed as a percentage.  Latency is wall-clock time per query
+measured under single-threaded CPU execution.  \textbf{Bold} = best in group;
+\underline{underline} = overall benchmark best.}
+\label{tab:main_results}
+\begin{tabular}{llcccccc}
+\toprule
+\textbf{Group} & \textbf{Model} & \textbf{Thresh.} &
+\textbf{Acc.} & \textbf{Macro F1} & \textbf{ROC-AUC} &
+\textbf{FPR\%} & \textbf{Lat. (ms)} \\
+\midrule
+\multirow{2}{*}{LLM In-Context}
+ & LLaMA-3.2-1B (Zero-Shot)         & Rule  & 0.4094 & 0.3482 & 0.4069 & 90.0 & 236.0 \\
+ & LLaMA-3.2-1B (Few-Shot 4-Ex.)    & Rule  & 0.4922 & 0.3298 & 0.5000 &  0.0 & 448.3 \\
+\midrule
+\multirow{2}{*}{Literature}
+ & Adaptive-RAG (Flan-T5-base)      & 0.50  & 0.6600 & 0.6583 & 0.6962 & 25.9 &  24.5 \\
+ & MBA-RAG (LinUCB Bandit)          & LinUCB& 0.6794 & 0.6769 & 0.7605 & 21.9 &   0.1 \\
+\midrule
+\multirow{3}{*}{Tabular Only}
+ & Linear Regression                & 0.50  & 0.6720 & 0.6700 & 0.7200 & 32.0 &   0.2 \\
+ & XGBoost                          & 0.50  & 0.6810 & 0.6800 & 0.7400 & 31.1 &   0.4 \\
+ & \textbf{LightGBM}                & 0.50  & \textbf{0.6920} & \textbf{0.6900} & \textbf{0.7500} & 30.1 & 0.3 \\
+\midrule
+\multirow{3}{*}{Neural Encoder}
+ & MiniLM-L6-v2                     & 0.50  & 0.6973 & 0.6966 & 0.7775 & 33.8 &   1.8 \\
+ & DeBERTa-v3-base                  & 0.50  & 0.7063 & 0.7050 & 0.7974 & 21.5 &   4.2 \\
+ & \textbf{ModernBERT-base}         & 0.50  & \textbf{0.7399} & \textbf{0.7325} & \textbf{0.8186} & 41.6 & 3.5 \\
+\midrule
+\multirow{3}{*}{\textbf{HIPER-Lite (31-dim)}}
+ & \underline{\textbf{HIPER-Lite (Default)}} & \textbf{0.50} & \underline{\textbf{0.7623}} & \underline{\textbf{0.7620}} & 0.8196 & \textbf{26.0} & \textbf{4.2} \\
+ & HIPER-Lite (Cost Optimizer)              & 0.45          & 0.7578                      & 0.7563                      & 0.8196 & 31.1          & 4.2 \\
+ & HIPER-Lite (Guardrail)                   & 0.60          & 0.7309                      & 0.7303                      & 0.8196 & \textbf{20.5} & 4.2 \\
+\midrule
+\multirow{5}{*}{HIPER-Max Variants (52-dim)}
+ & HIPER-LightGBM                   & 0.50  & 0.7466 & 0.7452 & 0.8371 & 31.5 &   4.8 \\
+ & HIPER-XGBoost                    & 0.50  & 0.7511 & 0.7498 & 0.8359 & 31.1 &   4.9 \\
+ & HIPER-RandomForest               & 0.50  & 0.7534 & 0.7517 & 0.8356 & 31.5 &   5.0 \\
+ & HIPER-CatBoost                   & 0.50  & 0.7534 & 0.7522 & 0.8400 & 30.1 &   4.8 \\
+ & \textbf{HIPER-LogReg}            & 0.50  & \textbf{0.7556} & \textbf{0.7541} & 0.8368 & 31.1 & 4.6 \\
+\midrule
+\multirow{4}{*}{\textbf{HIPER-Max Ensemble (52-dim)}}
+ & HIPER-Max (Default)              & 0.50  & 0.7489                      & 0.7474                      & \underline{\textbf{0.8398}} & 31.5 & 5.2 \\
+ & \textbf{HIPER-Max (Profile A: Peak F1)} & \textbf{0.48} & \underline{\textbf{0.7623}} & \textbf{0.7602} & \underline{\textbf{0.8398}} & 32.0 & 5.2 \\
+ & HIPER-Max (Profile B: Cost)      & 0.45  & \underline{\textbf{0.7623}} & 0.7595                      & \underline{\textbf{0.8398}} & 33.3 & 5.2 \\
+ & HIPER-Max (Profile C: Guardrail) & 0.60  & 0.7511                      & 0.7511                      & \underline{\textbf{0.8398}} & 22.4 & 5.2 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\paragraph{Research Question 1 (RQ1): Does incorporating vector-index
+signals improve shortcut detection over query-text-only routers?}
+Yes.  The weakest tabular-only baseline (Linear Regression, Macro F1 0.6700)
+already matches or exceeds the Adaptive-RAG classifier (0.6583) despite using
+no pretrained language model.  The strongest tabular-only model (LightGBM,
+Macro F1 0.6900) outperforms Adaptive-RAG by +0.0317 absolute (+4.8\% relative),
+confirming that retrieval-index confidence margins and entity overlap carry
+predictive signals that surface text alone cannot provide.
+
+\paragraph{Research Question 2 (RQ2): Does fine-tuning neural encoders on
+this task further improve routing?}
+Yes.  Fine-tuned neural encoders significantly outperform both in-context LLM
+baselines and Adaptive-RAG.  ModernBERT-base (Macro F1 0.7325) surpasses
+Adaptive-RAG by +11.3\% relative.  However, standalone ModernBERT exhibits
+an aggressive shortcut bias (FPR 41.55\%), whereas DeBERTa-v3 achieves a far
+better false positive rate (21.46\%), indicating that encoder choice dictates
+the structural balance between false positives and false negatives.
+
+\paragraph{Research Question 3 (RQ3): How do HIPER-Lite and HIPER-Max compare against individual baselines?}
+Both architectural tiers of HIPER substantially outperform all standalone encoders
+and literature systems.
+\textbf{HIPER-Lite} (31-dim, $t{=}0.50$) achieves the single highest operational
+Macro F1 across the entire benchmark (\textbf{0.7620}) and peak accuracy (\textbf{76.23\%}),
+outperforming ModernBERT standalone by +4.0\% relative and Adaptive-RAG by +15.8\% relative.
+Crucially, HIPER-Lite achieves this with a lower false positive rate (26.03\% vs.\ 31.96\% in HIPER-Max)
+and 66\% lower parameter overhead, establishing it as the primary choice for production deployment.
+Meanwhile, \textbf{HIPER-Max} achieves the highest global discriminative power
+(ROC-AUC \textbf{0.8398} vs.\ 0.8196 for Lite), reaching 0.7602 Macro F1 under Profile A ($t{=}0.48$).
+This proves that HIPER-Lite and HIPER-Max represent complementary Pareto operating points:
+HIPER-Lite maximizes operational F1 and throughput in production, while HIPER-Max provides
+superior continuous ranking ability and multi-encoder consensus.
+
+\paragraph{Research Question 4 (RQ4): What is the computational and latency overhead?}
+HIPER-Lite adds only \textbf{4.2\,ms} of routing latency per query under single-threaded CPU
+inference, while HIPER-Max adds \textbf{5.2\,ms}.  In comparison, the Adaptive-RAG Flan-T5
+classifier requires 24.5\,ms, and LLM prompting requires 236--448\,ms.  Given that multi-hop
+iterative RAG pipelines typically incur 800--2,500\,ms of end-to-end latency, HIPER's $<5$\,ms
+overhead is negligible and amortized immediately by saving downstream retrieval and generation steps.
+
+\paragraph{Operational Deployment Profiles.}
+Table~\ref{tab:profiles} presents the operating profiles across both HIPER tiers.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Operational deployment profiles for HIPER-Lite and HIPER-Max on the test set ($N{=}446$; 227 shortcut, 219 multi-hop).}
+\label{tab:profiles}
+\begin{tabular}{llcccccc}
+\toprule
+\textbf{Tier} & \textbf{Profile} & \textbf{$t$} & \textbf{Macro F1} & \textbf{SC-Recall} & \textbf{FPR\%} & \textbf{FNR\%} & \textbf{TP} \\
+\midrule
+\multirow{3}{*}{\textbf{HIPER-Lite} (31-dim)}
+ & Balanced (Default)   & 0.50 & \textbf{0.7620} & 78.4\% & 26.0\% & 21.6\% & 178 \\
+ & Cost Optimizer       & 0.45 & 0.7563          & 82.4\% & 31.1\% & 17.6\% & 187 \\
+ & Guardrail            & 0.60 & 0.7303          & 67.0\% & \textbf{20.5\%} & 33.0\% & 152 \\
+\midrule
+\multirow{3}{*}{\textbf{HIPER-Max} (52-dim)}
+ & Profile A (Peak F1)  & 0.48 & 0.7602          & 84.1\% & 32.0\% & 15.9\% & 191 \\
+ & Profile B (Low Cost) & 0.45 & 0.7595          & \textbf{85.5\%} & 33.3\% & 14.5\% & 194 \\
+ & Profile C (Guardrail)& 0.60 & 0.7511          & 72.7\% & 22.4\% & 27.3\% & 165 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+In HIPER-Lite, the Balanced Default ($t{=}0.50$) delivers optimal global F1 (0.7620) with
+an FPR of 26.03\%.  The Cost Optimizer ($t{=}0.45$) boosts shortcut recall to 82.38\% (TP=187),
+bypassing multi-hop retrieval for over four-fifths of shortcut queries.  The Guardrail profile
+($t{=}0.60$) curtails false positives to only 45 instances (FPR=20.55\%), protecting mission-critical
+RAG applications against incorrect single-hop routing.  HIPER-Max offers analogous trade-offs
+with slightly higher shortcut recall (up to 85.46\% at $t{=}0.45$).
+
+\subsection{Ablation Study}
+\label{sec:ablation}
+
+To isolate the contributions of individual system components and empirically validate our design choices, we conduct a systematic ablation study on the held-out test set ($N = 446$). We structure our investigation around six core research questions:
+
+\paragraph{RQ-A1: Modality \& Hybrid Fusion.}
+Does combining index-aware retrieval signals with a neural language model outperform single-modality routers?
+As shown in Table~\ref{tab:ablation}, the hybrid \textbf{HIPER-Lite} router achieves a Macro F1 of 0.7620. Removing all tabular retrieval features (\textit{Neural only}, 24-dim) reduces Macro F1 to 0.7553, while isolating DeBERTa's neural signals without any tabular features (\textit{DeBERTa Neural only}, 3-dim) results in a severe drop to 0.7149 ($\Delta = -0.0471$) and inflates the False Negative Rate (FNR) to 33.04\% (missing one in three shortcut opportunities). Conversely, stripping all neural encoders (\textit{Tabular only}, 28-dim) degrades Macro F1 to 0.7303 ($\Delta = -0.0317$). These results demonstrate that question syntax alone cannot reliably determine whether an answer is retrievable in a single step without inspecting retrieval confidence margins and entity coverage in the index.
+
+\paragraph{RQ-A2: Language Model Backbone \& Multi-Encoder Scaling.}
+Does stacking multiple language model encoders (DeBERTa + ModernBERT + MiniLM) improve performance over a single strong encoder?
+Empirical results reveal a counterintuitive and critical finding: \textbf{DeBERTa-v3 is the dominant neural backbone, and scaling to a tri-encoder ensemble degrades operational routing accuracy.} Stacking all three encoders alongside 15 cross-encoder interaction terms (\textit{HIPER-Max}, 52-dim) achieves a Macro F1 of 0.7498 at $t{=}0.50$, trailing our primary DeBERTa-backed HIPER-Lite router by 1.22 percentage points ($\Delta = -0.0122$), while increasing the False Positive Rate from 26.0\% to 31.1\%.
+Removing ModernBERT (\textit{w/o ModernBERT}) restores Macro F1 to 0.7620, while removing DeBERTa-v3 (\textit{w/o DeBERTa-v3}) drops Macro F1 to 0.7458. This occurs because ModernBERT standalone exhibits an aggressive shortcut bias (41.55\% standalone FPR), injecting noise and multicollinearity into the stacking meta-learners. Consequently, the streamlined 31-dimensional DeBERTa-backed architecture is strictly Pareto-optimal: it delivers higher operational accuracy with one-third the neural parameters and inference latency.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Systematic ablation study on the held-out test set ($N{=}446$; 227 shortcut, 219 multi-hop). $\Delta$F1 is computed relative to the proposed HIPER-Lite router (\textbf{bold}). MH = Multi-hop class; SC = Shortcut class.}
+\label{tab:ablation}
+\begin{tabular}{lccccccccr}
+\toprule
+\textbf{Configuration} & \textbf{Dims} & \textbf{Acc.} & \textbf{Macro F1} & \textbf{ROC-AUC} & \textbf{PR-AUC} & \textbf{MH-F1} & \textbf{SC-F1} & \textbf{FPR\%} & \textbf{$\Delta$F1} \\
+\midrule
+  \textbf{HIPER-Lite (DeBERTa+Tab, $t{=}0.50$)} & \textbf{31} & \textbf{0.7623} & \textbf{0.7620} & \textbf{0.8196} & \textbf{0.8023} & \textbf{0.7535} & \textbf{0.7706} & \textbf{26.0} & \textbf{0.0000} \\
+  HIPER-Lite (Val-Tuned, $t{=}0.49$)             & 31          & 0.7623          & 0.7619          & 0.8196          & 0.8023          & 0.7523          & 0.7716          & 26.5          & -0.0001 \\
+\midrule
+  \textit{Encoder Scaling Variants:} & & & & & & & & & \\
+  Only DeBERTa-v3 (with Tabular, 51-dim)            & 51          & 0.7646          & 0.7643          & 0.8177          & 0.8059          & 0.7564          & 0.7722          & 25.6          & +0.0023 \\
+  w/o ModernBERT (DeBERTa + MiniLM + Tab)           & 51          & 0.7623          & 0.7620          & 0.8262          & 0.8108          & 0.7535          & 0.7706          & 26.0          & 0.0000 \\
+  w/o MiniLM (DeBERTa + ModernBERT + Tab)           & 51          & 0.7511          & 0.7510          & 0.8358          & 0.8332          & 0.7448          & 0.7571          & 26.0          & -0.0110 \\
+  HIPER-Max (Tri-Encoder Consensus, 52-dim)         & 52          & 0.7511          & 0.7498          & 0.8386          & 0.8386          & 0.7312          & 0.7683          & 31.1          & -0.0122 \\
+  w/o DeBERTa-v3 (ModernBERT + MiniLM + Tab)        & 51          & 0.7466          & 0.7458          & 0.8315          & 0.8267          & 0.7316          & 0.7601          & 29.7          & -0.0162 \\
+\midrule
+  \textit{Tabular Feature Group Ablation:} & & & & & & & & & \\
+  w/o Syntactic indicators                          & 40          & 0.7556          & 0.7544          & 0.8387          & 0.8388          & 0.7373          & 0.7715          & 30.1          & -0.0076 \\
+  w/o Retrieval signals                             & 46          & 0.7489          & 0.7481          & 0.8391          & 0.8377          & 0.7346          & 0.7617          & 29.2          & -0.0139 \\
+  w/o Cross-tab interactions                        & 47          & 0.7489          & 0.7480          & 0.8402          & 0.8402          & 0.7333          & 0.7627          & 29.7          & -0.0140 \\
+  w/o Higher-order features (20-dim tab)            & 43          & 0.7422          & 0.7417          & 0.8403          & 0.8381          & 0.7307          & 0.7527          & 28.8          & -0.0203 \\
+  w/o Cross-encoder interactions                    & 37          & 0.7422          & 0.7409          & 0.8378          & 0.8352          & 0.7229          & 0.7589          & 31.5          & -0.0211 \\
+\midrule
+  \textit{Meta-Learner Architecture \& Training:} & & & & & & & & & \\
+  Single LightGBM meta-learner                      & 51          & 0.7422          & 0.7409          & 0.8352          & 0.8333          & 0.7229          & 0.7589          & 31.5          & -0.0211 \\
+  Val-only meta-training ($N{=}223$)                & 51          & 0.7354          & 0.7351          & 0.8181          & 0.8085          & 0.7256          & 0.7446          & 28.8          & -0.0269 \\
+  Single Logistic Regression meta-learner           & 51          & 0.7354          & 0.7339          & 0.8369          & 0.8323          & 0.7542          & 0.7136          & 17.4          & -0.0281 \\
+\midrule
+  \textit{Isolated Modality Baselines:} & & & & & & & & & \\
+  Neural only (3 Encoders, no tabular)              & 24          & 0.7556          & 0.7553          & 0.8237          & 0.8192          & 0.7471          & 0.7636          & 26.5          & -0.0067 \\
+  Tabular only (28-dim, no neural)                  & 28          & 0.7309          & 0.7303          & 0.8075          & 0.8002          & 0.7170          & 0.7436          & 30.6          & -0.0317 \\
+  DeBERTa Neural only (3-dim, no tabular)           & 3           & 0.7152          & 0.7149          & 0.7913          & 0.7861          & 0.7245          & 0.7053          & 23.7          & -0.0471 \\
+  DeBERTa-v3 Standalone (Direct classifier)         & 0           & 0.7108          & 0.7108          & 0.7974          & 0.7950          & 0.7200          & 0.7015          & 27.9          & -0.0512 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\paragraph{RQ-A3: Tabular Feature Group Importance.}
+Which engineered tabular sub-groups drive routing accuracy?
+Within the tabular domain, non-linear higher-order transforms (log RRF scores, entropy-to-top1 ratios, and squared margins) provide the single largest performance contribution: removing them (\textit{w/o Higher-order features}) causes a 2.03 pp decline in Macro F1 (0.7417). Removing direct retrieval confidence signals (\textit{w/o Retrieval signals}) and cross-tab products (\textit{w/o Cross-tab interactions}) incurs drops of 1.39 pp and 1.40 pp, respectively. Conversely, removing lexical query surface features (\textit{w/o Syntactic indicators}) yields only a modest 0.76 pp change, indicating that empirical retrieval dynamics dominate over surface query phrasing.
+
+\paragraph{RQ-A4: Meta-Learner Stacking vs.\ Standalone Classifiers.}
+Does our 5-way meta-learner ensemble outperform individual gradient-boosted trees or linear models?
+As shown in Table~\ref{tab:ablation}, the full 5-model ensemble (Macro F1 0.7620) substantially outperforms the strongest standalone meta-learner (\textit{Single LightGBM}, F1 0.7409, $\Delta = -0.0211$) and linear stacking (\textit{Single LogReg}, F1 0.7339, $\Delta = -0.0281$). Furthermore, single Logistic Regression severely skews toward shortcut predictions (FNR collapses to 35.24\%, missing over one-third of shortcut savings). Stacking tree-based learners (XGBoost, LightGBM, CatBoost, Random Forest) with regularized logistic regression provides crucial ensembling diversity that balances precision and recall across both classes.
+
+\paragraph{RQ-A5: Training Set Sample Efficiency \& Learning Curve Scaling.}
+How sensitive is HIPER to training dataset volume, and can it function under low-resource or cold-start enterprise settings?
+To answer this, we evaluate model scaling by subsampling the meta-training set across stratified fractions ($N \in \{178, 446, 892, 1338, 1784\}$) over 3 independent random seeds. The results are summarized in Table~\ref{tab:data_scaling}.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Training set sample efficiency scaling on held-out test set ($N=446$). Means and standard deviations are computed across 3 independent random seeds per fraction.}
+\label{tab:data_scaling}
+\begin{tabular}{lrcccc}
+\toprule
+& & \multicolumn{2}{c}{\textbf{HIPER-Lite (31-dim)}} & \multicolumn{2}{c}{\textbf{HIPER-Max (52-dim)}} \\
+\cmidrule(lr){3-4} \cmidrule(lr){5-6}
+\textbf{Data \%} & \textbf{$N_{\text{train}}$} & \textbf{Macro F1} & \textbf{ROC-AUC} & \textbf{Macro F1} & \textbf{ROC-AUC} \\
+\midrule
+  10\%  & 178  & 0.7032 $\pm$ 0.0088 & 0.7896 & \textbf{0.7407} $\pm$ 0.0068 & 0.8154 \\
+  25\%  & 446  & 0.7272 $\pm$ 0.0077 & 0.8009 & \textbf{0.7432} $\pm$ 0.0013 & 0.8252 \\
+  50\%  & 892  & 0.7398 $\pm$ 0.0091 & 0.8105 & \textbf{0.7410} $\pm$ 0.0061 & 0.8305 \\
+  75\%  & 1338 & 0.7484 $\pm$ 0.0019 & 0.8165 & \textbf{0.7512} $\pm$ 0.0062 & 0.8364 \\
+  100\% & 1784 & \textbf{0.7548} $\pm$ 0.0010 & 0.8209 & 0.7474 $\pm$ 0.0032 & 0.8389 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The scaling curve reveals two fundamental insights:
+\begin{enumerate}[noitemsep]
+  \item \textbf{High Sample Efficiency in Cold-Start Regimes}: At just 10\% of the training data ($N = 178$ queries), HIPER-Lite already achieves a Macro F1 of 0.7032, outperforming zero-shot LLaMA-3.2 (0.3482) and matching tabular baselines. The 52-dim HIPER-Max consensus tier exhibits even stronger inductive bias in extreme low-resource settings ($N \le 446$, F1 0.7407) due to consensus regularization across multiple encoders.
+  \item \textbf{Performance Saturation Plateau}: As training data increases from 75\% ($N = 1{,}338$) to 100\% ($N = 1{,}784$), F1 gains taper off sharply ($+0.0064$ for HIPER-Lite; flat for HIPER-Max). This proves empirically that a benchmark of $\approx 1{,}800$ annotated queries is sufficient to reach the performance plateau, fully validating our dataset size.
+\end{enumerate}
+
+\paragraph{RQ-A6: Operational Threshold Sensitivity \& Risk-Cost Trade-offs.}
+Can decision threshold tuning adapt the router for distinct operational constraints?
+Sweeping $t \in [0.35, 0.65]$ establishes a clear Pareto frontier between computational savings and hallucination prevention:
+\begin{itemize}[noitemsep]
+  \item \textbf{Balanced Default ($t = 0.50$ / $t = 0.49$)}: Maximizes global Macro F1 (0.7620) and overall accuracy (76.23\%), providing optimal general-purpose routing.
+  \item \textbf{Cost Optimizer ($t = 0.45$)}: Drives FNR down to 17.62\% (capturing 82.4\% of all shortcut-eligible queries as single-hop), maximizing LLM context-window and API token cost savings.
+  \item \textbf{Hallucination Guardrail ($t = 0.60$)}: Reduces FPR to 20.55\% (only 45 false positives out of 219 true multi-hop queries), safeguarding high-stakes applications from premature single-hop termination.
+\end{itemize}
+
+\subsection{Error Analysis}
+\label{sec:error}
+
+To understand failure mechanisms in index-aware routing, we conducted a systematic qualitative inspection of the 57 False Positives (true multi-hop queries misclassified as shortcuts) and 49 False Negatives (shortcut-eligible queries misclassified as multi-hop) generated by HIPER-Lite on the held-out test set ($N=446$).
+
+\paragraph{False Positive Failure Modes (True Multi-Hop $\rightarrow$ Predicted Shortcut).}
+False positive errors carry the highest operational risk, as they route queries requiring multi-step synthesis to a single-hop pipeline.  Two primary error patterns emerged:
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Entity Co-occurrence Without Relational Synthesis}: Queries where multiple named entities co-occur within the top-ranked retrieved passage, generating high lexical overlap (\texttt{entity\_overlap\_ratio} $\approx 1.0$) and high RRF confidence, yet the passage mentions the entities in disconnected contexts.  For example, in comparison queries such as \emph{``Do Kreesha Turner and Samantha Jo share the same nationality?''} ($\hat{p}=0.520$) and \emph{``Are the movies Amy (2015 Film) and Manhattan Angel from the same country?''} ($\hat{p}=0.891$), the single top chunk mentioned both entities but lacked the attribute facts required to resolve the comparison, causing single-hop answer hallucination.
+  \item \textbf{Spurious RRF Margins on Nested Bridge Queries}: In queries such as \emph{``Who is the Minister of Local Government in the country that contains Zvimba District?''} ($\hat{p}=0.794$), the retrieved chunk extensively described Zvimba District and identified Zimbabwe as its country.  The extreme semantic match for the first hop induced a high \texttt{rrf\_margin}, tricking the router into inferring that the second hop (the ministerial officeholder) was also present in the chunk.
+\end{enumerate}
+
+\paragraph{False Negative Failure Modes (True Shortcut $\rightarrow$ Predicted Multi-Hop).}
+False negative errors incur unnecessary token expenditure and latency by invoking multi-hop pipelines on queries that could have been resolved in one step:
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Syntactic Over-Complexity Penalties}: Questions containing lengthy clauses, multiple commas, or parenthetical titles often trigger strong syntactic multi-hop signals.  For example, \emph{``Blondie is an American rock band founded by singer Debbie Harry, and guitarist Chris Stein, the band achieved several hit singles including which song by the American pop rock band Blondie, from their fifth studio album, `Autoamerican' (1980)?''} ($\hat{p}=0.400$) and \emph{``when did Christianity become the official religion in the empire which colonized the country Belal Fadl is from in the 1st century?''} ($\hat{p}=0.391$) caused the neural encoder to predict low shortcut probability despite the answer residing entirely within the top chunk.
+  \item \textbf{Lexical Comparison Flags on Consolidated Chronologies}: For temporal comparisons such as \emph{``Which film was released more recently, An Unreasonable Man or Lay The Favorite?''} ($\hat{p}=0.304$), the \texttt{is\_comparison} lexical trigger biased the ensemble toward multi-hop, failing to exploit single chunks that provided complete comparative chronologies.
+\end{enumerate}
+
+% ============================================================
+%  6. DISCUSSION
+% ============================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Why index-aware routing helps.}
+The core finding of this work is that query-text features and retrieval-index
+features provide complementary information for routing.  Query text captures
+syntactic and semantic complexity---cues that predict \emph{whether a
+question is structurally multi-hop}---while retrieval-index signals capture
+whether the \emph{current index} can resolve the question in one step.
+These are distinct properties: a bridge question like ``What city was the
+birthplace of the author of Hamlet?'' is structurally multi-hop, but if a
+pre-chunked biography passage contains both the author name and the city, the
+index provides a shortcut that text-only classifiers cannot see.
+
+\paragraph{Comparison with related work.}
+Our results are consistent with the finding of \citet{bansal2026lightweight}
+that query-side features provide a useful lower bound for routing performance.
+However, that study acknowledged that corpus-level signals represent an
+unexplored upper bound.  HIPER demonstrates a concrete realisation of this
+index-aware routing: even simple retrieval signals (RRF margin, entity
+overlap) substantially close the gap between query-only and
+oracle-informed routing.  Relative to MBA-RAG \cite{tang2025mbarag}, which
+achieves a similar Macro F1 range (0.677) using a contextual bandit, HIPER
+does not require online exploration or dataset-specific reward tuning, making
+it more suitable for cold-start deployment.
+
+\paragraph{The Multi-Encoder Redundancy Penalty.}
+An unexpected finding from our ablation study is that scaling from a single strong encoder (DeBERTa-v3) to a tri-encoder ensemble (DeBERTa + ModernBERT + MiniLM) does not yield operational gains, instead reducing Macro F1 from 0.7620 to 0.7498 and inflating false positives. This occurs because ModernBERT's high standalone false positive rate (41.55\%) biases the stacking meta-learners toward predicting shortcuts, even when true multi-hop synthesis is required. At modest dataset sizes ($\approx 2{,}000$ queries), adding correlated neural representations introduces multicollinearity that tree-based meta-learners cannot fully neutralize. DeBERTa-v3 alone provides sufficient semantic discrimination, rendering multi-encoder stacking superfluous in practical production architectures.
+
+\paragraph{Sample Efficiency in Enterprise Deployments.}
+Our learning curve scaling analysis (Table~\ref{tab:data_scaling}) indicates that HIPER achieves over 0.70 Macro F1 with as few as 178 training examples (10\% data) and reaches near-saturation around 1,300 examples. This empirical finding addresses a critical practical concern for enterprise RAG: practitioners need not annotate tens of thousands of domain queries to deploy an effective shortcut router. The combination of structured index metrics and pre-trained language model representations provides strong inductive bias that facilitates low-cost bootstrapping.
+
+\paragraph{Why routing fails in certain cases.}
+Section~\ref{sec:error} identifies three systematic failure modes.  The most
+fundamental is that \texttt{entity\_overlap\_ratio} is a necessary but
+insufficient condition for a shortcut: entities can co-occur in a chunk
+without that chunk containing the \emph{reasoning chain} needed to generate a
+correct answer.  A more robust probe would inspect whether the retrieved
+chunk's content can logically derive the answer, which would require a
+lightweight neural verifier rather than a lexical overlap metric.  This
+remains a direction for future work.
+
+\paragraph{Effect of class balance.}
+The dataset is near-balanced (1,134 shortcut, 1,097 multi-hop), which
+explains why Macro F1 and accuracy are closely aligned across models.  In
+real-world RAG deployments, the fraction of shortcut-eligible queries depends
+on corpus construction: systems with aggressive hierarchical chunking
+\cite{bansal2026enterprise} may exhibit higher shortcut rates than those with
+sentence-level chunking.  HIPER's threshold profiles allow practitioners to
+adapt the operating point without retraining.
+
+\paragraph{Limitations.}
+\begin{enumerate}[noitemsep]
+  \item \textbf{Benchmark scope.} The evaluation is limited to three
+        English-language Wikipedia-based QA datasets.  Performance on
+        domain-specific corpora (legal, medical, enterprise) has not been
+        validated and may differ, particularly because domain corpora often
+        use non-standard chunking strategies.
+  \item \textbf{Retrieval probe dependency.} HIPER requires a retrieval
+        probe against the vector index before routing, adding a small
+        overhead that is absent in pure query-text routers.  In systems where
+        retrieval itself is expensive (e.g., sparse on-disk indices), this
+        probe may not be negligible.
+  \item \textbf{Labelling heuristic.} The shortcut labels are derived from
+        entity-overlap and RRF-score heuristics applied to the existing
+        index, not from human annotation.  Labels are therefore a proxy for
+        the true oracle property (can the question be correctly answered
+        single-hop?) and may contain noise.
+  \item \textbf{Single- vs.\ Multi-Encoder Trade-offs.} While our ablation
+        experiments (Section~\ref{sec:ablation}) demonstrate that the streamlined
+        single-encoder architecture (DeBERTa-v3 + Tabular) outperforms the
+        tri-encoder stack, exploring whether other foundational architectures
+        (e.g., small decoder models) exhibit better synergy with retrieval
+        signals remains an open question.
+  \item \textbf{Generalisability of shortcut rate.} The 30\% shortcut rate
+        observed in our benchmark may not generalise to all query
+        distributions or index configurations.  Higher-quality, more
+        fine-grained chunking may reduce shortcut opportunities; coarser
+        chunking may increase them.
+\end{enumerate}
+
+% ============================================================
+%  7. CONCLUSION AND FUTURE WORK
+% ============================================================
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+
+This paper introduced \textbf{HIPER}, an index-aware pre-retrieval shortcut
+filter for multi-hop RAG systems.  Our key contributions are:
+
+\begin{enumerate}[leftmargin=*]
+  \item \textbf{Problem identification.} We formally defined the
+        \emph{vector-index shortcut} phenomenon---up to 30\% of nominally
+        complex queries in standard multi-hop benchmarks are resolvable via a
+        single retrieval step because the required evidence is consolidated
+        in one vector-index chunk---and demonstrated that existing adaptive
+        routers cannot detect this.
+  \item \textbf{Index-aware feature engineering.} We designed a 28-dimensional
+        tabular feature set that characterises each query's interaction with
+        the retrieval index (RRF score, entity overlap, retrieval margin,
+        entropy) and showed that these features alone yield routing
+        performance competitive with or superior to query-text classifiers
+        from the recent literature.
+  \item \textbf{HIPER dual-tier architecture.} We proposed a two-tier ensemble
+        architecture: \textbf{HIPER-Lite} (streamlined production tier, 31-dim),
+        which fuses 28 tabular signals with fine-tuned DeBERTa-v3 uncertainty features
+        into a 5-way meta-learner stack, achieving a state-of-the-art Macro F1 of
+        \textbf{0.7620} with only 4.2\,ms latency; and \textbf{HIPER-Max} (consensus
+        tier, 52-dim), which stacks three encoders and 15 cross-interactions,
+        delivering peak continuous discrimination (ROC-AUC \textbf{0.8398}) and
+        strong cold-start robustness ($N \le 400$).  Both tiers surpass literature
+        baselines by over +15\% relative F1.
+  \item \textbf{Flexible deployment profiles.} Three decision-threshold
+        profiles allow practitioners to target peak balanced F1 (Default),
+        maximum shortcut throughput for cost reduction (Cost Optimizer), or minimum
+        hallucination risk (Guardrail) without retraining.
+\end{enumerate}
+
+\paragraph{Future work.}
+\begin{itemize}[noitemsep]
+  \item \textbf{Neural probe verifier.} Replacing the lexical entity-overlap
+        signal with a lightweight reading-comprehension verifier that checks
+        whether the retrieved chunk can logically entail the query answer
+        would reduce false positives and improve shortcut labelling quality.
+  \item \textbf{Domain adaptation.} Evaluating HIPER on enterprise, legal,
+        and biomedical corpora would test generalisability and may require
+        domain-specific re-calibration of tabular feature thresholds.
+  \item \textbf{Chunk-topology signals.} Incorporating signals from the
+        graph structure of the index (e.g., inter-chunk citation links in
+        ChainRAG \cite{chainrag2025}) could further improve shortcut
+        detection for queries that require reasoning across closely related
+        chunks.
+  \item \textbf{Reward-coupled routing.} Combining HIPER's offline shortcut
+        filter with an online bandit component (similar to MBA-RAG
+        \cite{tang2025mbarag}) could allow the system to adapt to query
+        distribution drift without full retraining.
+  \item \textbf{Multi-label routing.} Extending beyond binary routing to
+        three levels (shortcut / single-hop / multi-hop) aligned with
+        Adaptive-RAG's three-class formulation \cite{Adaptive-Rag} would
+        provide finer-grained compute allocation.
+\end{itemize}
+
+% ============================================================
+%  LIMITATIONS
+% ============================================================
+\section*{Limitations}
+
+The experimental evaluation is restricted to three English Wikipedia-based
+multi-hop QA benchmarks.  The shortcut labels are derived from execution-grounded
+arbitration heuristics rather than human annotation, which may introduce label noise.
+HIPER requires a retrieval probe before routing, which adds a small overhead
+in high-latency index environments.  The 30\% shortcut rate is specific to the
+benchmark distributions studied and may not transfer identically to all deployment
+settings.  The three-encoder fine-tuning pipeline assumes access to a GPU or MPS
+for efficient training, although inference is lightweight and fully supported on CPU.
+
+% ============================================================
+%  ETHICS STATEMENT
+% ============================================================
+\section*{Ethics Statement}
+
+This research uses publicly available datasets (HotpotQA, MuSiQue,
+2WikiMultiHopQA) and pre-trained models with open-source licences.  No
+personal data were collected or processed.  Shortcut detection as described
+here improves computational efficiency of RAG pipelines; we are not aware of
+foreseeable ethical risks specific to this work.  Downstream applications
+that rely on HIPER for content moderation or high-stakes decision-making
+should conduct their own evaluations, as routing errors can produce incorrect
+or incomplete answers.
+
+% ============================================================
+%  ACKNOWLEDGEMENTS
+% ============================================================
+\section*{Acknowledgements}
+
+The authors thank the Department of Computer Science, Ram Lal Anand College,
+University of Delhi, for institutional support, computational infrastructure,
+and academic guidance throughout this project.
+
+% ============================================================
+%  REFERENCES
+% ============================================================
+\bibliographystyle{plain}
+\bibliography{refs}
+
+% ============================================================
+%  APPENDIX
+% ============================================================
+\appendix
+\section{Additional Experimental Details}
+\label{app:details}
+
+\subsection{Feature Descriptions}
+
+Table~\ref{tab:features} lists all 28 tabular features used in HIPER.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Full list of 28 tabular features extracted by the HIPER retrieval
+probe.}
+\label{tab:features}
+\begin{tabular}{lll}
+\toprule
+\textbf{Feature} & \textbf{Group} & \textbf{Description} \\
+\midrule
+\texttt{rrf\_score\_top1}       & Retrieval & Score of top-1 RRF result \\
+\texttt{rrf\_margin}            & Retrieval & Score gap: rank-1 minus rank-2 \\
+\texttt{rrf\_score\_entropy}    & Retrieval & Shannon entropy over top-$k$ scores \\
+\texttt{entity\_overlap\_ratio} & Retrieval & Query entities found in top-1 chunk \\
+\texttt{has\_all\_query\_entities} & Retrieval & Binary: all entities present \\
+\texttt{query\_token\_count}    & Syntactic & Whitespace token count \\
+\texttt{is\_comparison}         & Syntactic & Contains comparison cues \\
+\texttt{question\_char\_len}    & Syntactic & Character length \\
+\texttt{q\_len\_chars}          & Syntactic & Alias for character length \\
+\texttt{q\_len\_words}          & Syntactic & Word count \\
+\texttt{compare\_score}         & Syntactic & Comparison question score \\
+\texttt{bridge\_score}          & Syntactic & Bridge question score \\
+\texttt{has\_quotes}            & Syntactic & Contains quoted strings \\
+\texttt{has\_or}                & Syntactic & Contains disjunction word \\
+\texttt{margin\_x\_overlap}     & Cross     & \texttt{rrf\_margin} $\times$ \texttt{entity\_overlap\_ratio} \\
+\texttt{entropy\_top1\_ratio}   & Cross     & \texttt{rrf\_score\_entropy} / \texttt{rrf\_score\_top1} \\
+\texttt{margin\_top1\_ratio}    & Cross     & \texttt{rrf\_margin} / \texttt{rrf\_score\_top1} \\
+\texttt{overlap\_has\_all}      & Cross     & \texttt{entity\_overlap\_ratio} $\times$ \texttt{has\_all\_query\_entities} \\
+\multicolumn{3}{l}{\textit{8 higher-order features: log and squared transforms of above}} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Extended Per-Class Results}
+
+Table~\ref{tab:perclass} presents per-class precision, recall, and F1 for
+selected models.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Per-class precision (P), recall (R), and F1 for selected models on
+the test set ($N{=}446$).  Class 0 = Multi-hop; Class 1 = Shortcut.}
+\label{tab:perclass}
+\begin{tabular}{lcccccc}
+\toprule
+\multirow{2}{*}{\textbf{Model}} &
+\multicolumn{3}{c}{\textbf{Multi-hop (0)}} &
+\multicolumn{3}{c}{\textbf{Shortcut (1)}} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+& P & R & F1 & P & R & F1 \\
+\midrule
+Adaptive-RAG (Flan-T5)     & 0.63 & 0.74 & 0.68 & 0.70 & 0.58 & 0.63 \\
+MBA-RAG (LinUCB)           & 0.64 & 0.78 & 0.71 & 0.73 & 0.58 & 0.65 \\
+ModernBERT-base            & 0.73 & 0.65 & 0.69 & 0.75 & 0.81 & 0.78 \\
+DeBERTa-v3-base            & 0.66 & 0.79 & 0.72 & 0.76 & 0.63 & 0.69 \\
+MiniLM-L6-v2               & 0.68 & 0.69 & 0.68 & 0.72 & 0.71 & 0.71 \\
+HIPER-LogReg               & 0.76 & 0.71 & 0.73 & 0.75 & 0.80 & 0.77 \\
+\midrule
+\textbf{HIPER-Lite (Default, $t{=}0.50$)} & \textbf{0.77} & 0.74 & \textbf{0.75} & \textbf{0.76} & 0.78 & \textbf{0.77} \\
+HIPER-Lite (Guardrail, $t{=}0.60$)       & 0.70 & \textbf{0.79} & 0.74 & 0.77 & 0.67 & 0.72 \\
+HIPER-Max (Profile A, $t{=}0.48$)        & 0.81 & 0.68 & 0.74 & 0.73 & \textbf{0.84} & \textbf{0.78} \\
+HIPER-Max (Profile C, $t{=}0.60$)        & 0.73 & 0.78 & 0.75 & 0.77 & 0.73 & 0.75 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
+

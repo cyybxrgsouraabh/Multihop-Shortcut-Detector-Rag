@@ -1,0 +1,16 @@
+\begin{table}[t]
+\centering\small
+\caption{Training set sample efficiency ablation on held-out test set (=446$). Means and standard deviations are computed across 3 random seeds per data fraction.}
+\label{tab:data_scaling}
+\begin{tabular}{lrcccc}
+\toprule
+& & \multicolumn{2}{c}{\textbf{Full HIPER (52-dim)}} & \multicolumn{2}{c}{\textbf{HIPER-Lite (31-dim)}} \\n\cmidrule(lr){3-4} \cmidrule(lr){5-6}
+\textbf{Data \%} & \textbf{{train}$} & \textbf{Macro F1} & \textbf{ROC-AUC} & \textbf{Macro F1} & \textbf{ROC-AUC} \\n\midrule
+  10% & 178 & 0.7407 $\pm$ 0.0068 & 0.8154 & 0.7032 $\pm$ 0.0088 & 0.7896 \\
+  25% & 446 & 0.7432 $\pm$ 0.0013 & 0.8252 & 0.7272 $\pm$ 0.0077 & 0.8009 \\
+  50% & 892 & 0.7410 $\pm$ 0.0061 & 0.8305 & 0.7398 $\pm$ 0.0091 & 0.8105 \\
+  75% & 1338 & 0.7512 $\pm$ 0.0062 & 0.8364 & 0.7484 $\pm$ 0.0019 & 0.8165 \\
+  100% & 1784 & 0.7474 $\pm$ 0.0032 & 0.8389 & 0.7548 $\pm$ 0.0010 & 0.8209 \\
+\bottomrule
+\end{tabular}
+\end{table}
